@@ -25,14 +25,31 @@ Creating a database creates infrastructure that exists until the dashboard is
 deleted. Only do it when the user asked for something that needs to store
 data, and say so in one line before creating it.
 
-1. Call `hyros_get_dashboard_database`.
-2. `NOT_CREATED`: confirm with the user, then call
+The database tools act on the account HYROS is signed in with, which is not
+always the account of this repository: an admin signed in with their own
+account would get the database on theirs.
+
+1. Check that the account owns this repository: call
+   `hyros_get_dashboard_repository_token` with
+   `basename -s .git "$(git remote get-url origin)"`. When HYROS answers that
+   the repository is not this account's, HYROS is signed in with another
+   account: tell the user, naming both repositories from the answer, and do
+   not call `hyros_create_dashboard_database`.
+   - `hyros_create_customer_dashboard_database` available (a HYROS admin):
+     ask the user to confirm they want the database created for the account
+     of this repository, the number in its name (`dash-<number>-…`). Once
+     they confirm, use that tool with that number as `customerProductId` in
+     place of `hyros_create_dashboard_database` in step 3, and pass the same
+     number as `productId` to every `hyros_get_dashboard_database` call.
+   - Not available: stop here.
+2. Call `hyros_get_dashboard_database`.
+3. `NOT_CREATED`: confirm with the user, then call
    `hyros_create_dashboard_database` once. `FAILED`: tell the user, then call it
    once to try again.
-3. Call `hyros_get_dashboard_database` every 30 seconds until `READY`, at most
+4. Call `hyros_get_dashboard_database` every 30 seconds until `READY`, at most
    20 times. A new database takes one to three minutes; the step goes from
    `PROJECT` to `STARTUP`.
-4. Still `FAILED` after one retry, or not `READY` after 20 checks: stop and
+5. Still `FAILED` after one retry, or not `READY` after 20 checks: stop and
    tell the user the database could not be created and that HYROS support
    should look at it. Do not continue with the steps below.
 
