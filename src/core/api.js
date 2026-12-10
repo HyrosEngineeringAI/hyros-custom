@@ -1,9 +1,11 @@
 /**
  * Minimal browser client for the HYROS customer API (`/api/v1.0`).
  *
- * Every call is a GET with its arguments in the query string, except one:
+ * Every call is a GET with its arguments in the query string, except two:
  * runReport POSTs /reports/generate (starts a report, changes no data) and
- * reads it with GET /reports/poll/{id}, a read path like the others. Auth is
+ * reads it with GET /reports/poll/{id}, a read path like the others; and
+ * updateAdBudgetStatus PUTs /ads/budget-status, the one write the dashboard
+ * credential may make (the status and daily budget of Meta ad sets). Auth is
  * `Authorization: Bearer <token>`, the short-lived token from auth.js (handed
  * over by HYROS or from the HYROS sign-in); never an `API-Key`. The token
  * defines the account. An agency reads one of its client accounts by passing
@@ -47,7 +49,8 @@ export class ApiError extends Error {
 /**
  * The only paths this dashboard may call. Extra defense on top of the real
  * guarantee, which is the token's read-only credential on the server: HYROS
- * answers 403 to anything but a read from it.
+ * answers 403 to anything but a read from it, past the report POST and the
+ * ad-set PUT below.
  */
 export const READ_PATHS = Object.freeze([
   '/user-info',
@@ -90,6 +93,9 @@ function checkAccount(account) {
 
 /** The only POST: runReport starts a report with it. Not a read path, so get() refuses it. */
 const REPORT_GENERATE = '/reports/generate';
+
+/** The only write, a PUT: updateAdBudgetStatus sends it. Not a read path, so get() refuses it. */
+const ADS_BUDGET_STATUS = '/ads/budget-status';
 
 /** Waits before the first and second retry of a 429 that carries no Retry-After. */
 export const RATE_LIMIT_WAITS_MS = Object.freeze([1000, 2000]);
@@ -202,14 +208,14 @@ function messageOnly(body) {
  * One HTTP round trip. Returns `{ body }`, `{ unauthorized }` for a 401 or
  * `{ rateLimited, message, retryAfterMs }` for a 429; anything else that failed throws.
  */
-async function attempt(href, token, timeoutMs, payload, account) {
+async function attempt(href, token, timeoutMs, payload, account, method) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const headers = { accept: 'application/json', authorization: `Bearer ${token}` };
   if (account) headers[ACCOUNT_HEADER] = account;
   const init = payload === undefined
     ? { method: 'GET', headers }
-    : { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(payload) };
+    : { method, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(payload) };
   try {
     const res = await fetch(href, { ...init, signal: ctrl.signal });
 
@@ -257,11 +263,11 @@ async function tokenFor(reason) {
  * One round trip of `rel` (path and query): on the configured url, or through
  * the routes, which retry it on the next base after a network failure.
  */
-function attemptOn(rel, token, started, timeoutMs, payload, account) {
+function attemptOn(rel, token, started, timeoutMs, payload, account, method) {
   const at = async (base) => {
     const left = timeoutMs - (Date.now() - started);
     if (left <= 0) throw new ApiError(`HYROS call timed out after ${timeoutMs}ms`, null, 'timeout');
-    return attempt(`${base}${rel}`, token, left, payload, account);
+    return attempt(`${base}${rel}`, token, left, payload, account, method);
   };
   if (!cfg.routes) return at(cfg.url);
   return cfg.routes.withFallback('api', at).catch((err) => {
@@ -270,13 +276,13 @@ function attemptOn(rel, token, started, timeoutMs, payload, account) {
   });
 }
 
-/** A GET of `rel` (path and query), or a POST of `payload`, with the 401 and 429 policies above. */
-async function send(rel, timeoutMs, payload, account) {
+/** A GET of `rel` (path and query), or a POST (or `method`) of `payload`, with the 401 and 429 policies above. */
+async function send(rel, timeoutMs, payload, account, method = 'POST') {
   const started = Date.now();
   let token = await tokenFor();
   let reauthed = false;
   for (let limited = 0; ;) {
-    const out = await attemptOn(rel, token, started, timeoutMs, payload, account);
+    const out = await attemptOn(rel, token, started, timeoutMs, payload, account, method);
 
     if (out.unauthorized) {
       if (reauthed) {
@@ -462,4 +468,57 @@ export async function runReport(configuration, { pollMs = REPORT_POLL_MS, maxMs 
     }
     if (status !== 'IN_PROGRESS') throw new ApiError(`Unexpected report status: ${status ?? 'none'}`, body);
   }
+}
+
+/** The statuses updateAdBudgetStatus may set, and how many ad sets one call takes. */
+export const AD_STATUSES = Object.freeze(['ACTIVE', 'PAUSED']);
+export const MAX_AD_UPDATES = 50;
+
+/**
+ * The checks the ad updates pass before they are sent, worded as HYROS words
+ * them; null when they pass. HYROS validates the request as a whole, so a
+ * caller with more than MAX_AD_UPDATES splits them itself and knows each
+ * split is a separate all-or-nothing call.
+ */
+function checkAdUpdates(ads) {
+  if (!Array.isArray(ads) || !ads.length) return 'Missing required field: ads';
+  if (ads.length > MAX_AD_UPDATES) return `The maximum number of ads to be provided for update is ${MAX_AD_UPDATES}`;
+  for (const [i, ad] of ads.entries()) {
+    if (!ad || typeof ad !== 'object' || Array.isArray(ad)) return `Missing required field: ads[${i}]`;
+    if (typeof ad.adSourceId !== 'string' || !ad.adSourceId.trim()) return `Missing required field: ads[${i}].adSourceId`;
+    if (!AD_STATUSES.includes(ad.status)) return `Invalid ads[${i}].status '${ad.status}'. Accepted values: ${AD_STATUSES.join(', ')}`;
+    if (ad.dailyBudget !== undefined && ad.dailyBudget !== null && !(Number.isFinite(ad.dailyBudget) && ad.dailyBudget > 0)) {
+      return `ads[${i}].dailyBudget must be greater than zero`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Set the status, and optionally the daily budget, of Meta ad sets
+ * (PUT /ads/budget-status with `{ ads: [{ adSourceId, status, dailyBudget? }] }`).
+ * `adSourceId` is the ad set's `adSource.adSourceId` (the `id` of a
+ * `facebook_adset` attribution row); ads and other platforms are refused by
+ * HYROS, as are ad accounts without a Meta integration. Answers the body,
+ * `{ result: 'OK', request_id }`. The dashboard editor's credential is
+ * refused (403): only the page itself may send it.
+ *
+ * OK means HYROS passed the update on to Meta, not that Meta applied it:
+ * Meta declines a budget on an ad set whose campaign holds the budget (and
+ * the status with it), and a second change to the same ad set within 30 s.
+ * Bad input fails with 'bad_request' before any request; only the three
+ * fields are sent, since HYROS rejects unknown ones. Never shared in flight;
+ * a resend after a lost answer (401, 429, a fallback host) sets the same
+ * values again. `account` writes on a client account, as in get().
+ */
+export async function updateAdBudgetStatus(ads, { timeoutMs = DEFAULT_TIMEOUT_MS, account = null } = {}) {
+  if (!cfg) throw new ApiError('The HYROS API client is not configured', null, 'NO_TOKEN');
+  const bad = checkAdUpdates(ads);
+  if (bad) throw new ApiError(bad, null, 'bad_request');
+  const badAccount = checkAccount(account);
+  if (badAccount) throw badAccount;
+  const payload = {
+    ads: ads.map(({ adSourceId, status, dailyBudget }) => ({ adSourceId, status, ...(dailyBudget != null ? { dailyBudget } : {}) })),
+  };
+  return send(ADS_BUDGET_STATUS, timeoutMs, payload, account, 'PUT').then(bodyOf(ADS_BUDGET_STATUS));
 }

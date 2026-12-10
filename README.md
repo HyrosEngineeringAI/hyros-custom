@@ -2,7 +2,8 @@
 
 A per-account dashboard. It reads the account's data straight from the HYROS
 customer API (`/api/v1.0`) in the browser, with a read-only credential that lives in memory for the
-life of the page. It gets that credential one of two ways:
+life of the page. Its one write is the status and daily budget of Meta ad sets
+(`ctx.data.updateAdBudgetStatus`, `docs/RECIPES.md`). It gets that credential one of two ways:
 
 - **Inside HYROS** (an iframe): HYROS hands it a short-lived token over
   `postMessage`.
@@ -174,7 +175,8 @@ agent files (`.claude/`, `.cursor/`, `.githooks/`) and the `*.md` docs.
 - No downloads and no native dialogs (`alert`, `confirm`, `prompt`): the HYROS
   iframe sandbox blocks them.
 - Read paths only (`READ_PATHS` in `src/core/api.js`), and the credential is
-  read-only on the server either way.
+  read-only on the server either way, with two exceptions: the report POST
+  and the PUT that sets the status and daily budget of Meta ad sets.
 - At its own url, every new page load signs in again: the tokens are not
   stored. With a live HYROS session that is just a redirect.
 - No sign-out button yet. Revoking the session in HYROS cuts the dashboard

@@ -20,6 +20,8 @@
  *   report(configuration, { signal })  generate a report and poll it every 3 s, at most ~2 min:
  *                 the report `{ rows, totals, totalRows }`, or a rejection carrying FAILED or
  *                 EXPIRED and the server's message
+ *   updateAdBudgetStatus(ads)  PUT /ads/budget-status: set ACTIVE or PAUSED, and optionally the daily
+ *                 budget, of up to 50 Meta ad sets. The one write: OK means sent to Meta, not applied
  *   cached(key, loader)        a view's own memo: `loader()` once per key until invalidate()
  *   peek(key)                  the promise cached() holds for `key`, or undefined; never loads
  *   invalidate(key?)           drop one cached getter, or all of them (memos included)
@@ -103,6 +105,8 @@ export function createData({ api: client, accountId = null, now = () => new Date
     pagedInfo: (path, params, opts) => api.getPagedInfo(path, params, opts),
     // POST /reports/generate, then GET /reports/poll/<id> until it is done (api.js runReport).
     report: (configuration, opts) => api.runReport(configuration, opts),
+    // PUT /ads/budget-status (api.js updateAdBudgetStatus). Nothing cached changes: no getter reads a status or a budget.
+    updateAdBudgetStatus: (ads, opts) => api.updateAdBudgetStatus(ads, opts),
 
     // Prefixed so a view key can never shadow a getter.
     cached: (key, loader) => once(`view:${key}`, loader),
@@ -131,6 +135,7 @@ function scoped(api, account) {
     getPaged: (path, params, o) => api.getPaged(path, params, opts(o)),
     getPagedInfo: (path, params, o) => api.getPagedInfo(path, params, opts(o)),
     runReport: (configuration, o) => api.runReport(configuration, opts(o)),
+    updateAdBudgetStatus: (ads, o) => api.updateAdBudgetStatus(ads, opts(o)),
     connection: () => (typeof api.connection === 'function' ? api.connection() : null),
   };
 }

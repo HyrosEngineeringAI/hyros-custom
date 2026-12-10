@@ -85,7 +85,7 @@ Partial states are the view's job:
 | key | what |
 |---|---|
 | `root` | the element the view renders into (a fresh `<div class="view">` per render) |
-| `data` | the data API (`src/data/data.js`): `account()`, `adAccounts()`, `sources()`, `stages()`, `call`, `paged`, `pagedInfo`, `report` (POST `/reports/generate` plus its poll), `cached`, `invalidate`, `connection`, `accountId`, `now`. Bound to one account: the token's own, or the client account an agency picked in the switcher (`accountId`). Which paths to call and how to shape the rows: `docs/RECIPES.md` |
+| `data` | the data API (`src/data/data.js`): `account()`, `adAccounts()`, `sources()`, `stages()`, `call`, `paged`, `pagedInfo`, `report` (POST `/reports/generate` plus its poll), `updateAdBudgetStatus` (PUT `/ads/budget-status`, the one write), `cached`, `invalidate`, `connection`, `accountId`, `now`. Bound to one account: the token's own, or the client account an agency picked in the switcher (`accountId`). Which paths to call and how to shape the rows: `docs/RECIPES.md` |
 | `fmt` | `src/ui/fmt.js`: `money(v)`, `moneyIn(v, code)`, `money0(v)`, `int(v)`, `pct(v)`, `ratio(v)`, `date(iso)`, `datetime(iso)`, `currencyCode(code)`. Money is in the account currency, dates in the account timezone; a missing value prints `-` |
 | `esc(s)` | HTML-escape; use it on every string that came from HYROS |
 | `kpis(list)` | KPI tiles HTML, already wrapped in `<div class="kpis">`: `[{ label, value, sub?, meter?, minor?, cls? }]`. `label`, `value` and `sub` are rendered as **escaped text** (no HTML inside them; pass values already formatted with `fmt`). `sub` is the context line under the figure (a share, a rate, a unit cost the view already holds): give every tile one. `meter` is a share from 0 to 1 drawn as a small bar beside the sub line. `minor: true` moves the item out of the tiles into one slim strip under them: keep at most four headline tiles and make the supporting counts minor. `cls: 'hy'` goes on the tile and makes it the one highlight tile of the screen; `cls: 'good'` or `'bad'` goes on the figure (`.kpi-value`), the money tone; any other `cls` is ignored |
@@ -190,7 +190,9 @@ follows:
 - **Escape every string from data** with `ctx.esc` before it reaches
   `innerHTML`.
 - **Read paths only.** `READ_PATHS` in `src/core/api.js` is the list;
-  anything else fails with `not_allowed` before a request is made.
+  anything else fails with `not_allowed` before a request is made. The one
+  write, `ctx.data.updateAdBudgetStatus`, is sent only when the user asks
+  for it (`docs/RECIPES.md`, "Ad set status and budget").
 
 > **API limits (what a view must respect)**
 > - At most 50 ids, emails, tags or lead ids per call (`ids`, `emails`,
