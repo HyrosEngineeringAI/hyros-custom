@@ -5,9 +5,10 @@ short-lived token over `postMessage`. Opened at its own url it signs in with
 the HYROS account through the MCP OAuth server (authorization code with PKCE,
 scope `mcp:read`). Either way the browser calls the HYROS customer API
 (`/api/v1.0`) with `Authorization: Bearer <token>` and the credential is
-read-only. Every page load starts on the direct HYROS hosts; a call that
-gets no answer at all (an ad blocker, a firewall) is retried on the fallback
-hosts HYROS sets on the Vercel project at provisioning
+read-only, with one write: the status and daily budget of Meta ad sets.
+Every page load starts on the direct HYROS hosts; a call that gets no
+answer at all (an ad blocker, a firewall) is retried on the fallback hosts
+HYROS sets on the Vercel project at provisioning
 (`HYROS_FALLBACK_API_URL`, `HYROS_FALLBACK_AUTH_URL`; `src/core/routes.js`);
 without them the page has no fallback. HYROS sets `HYROS_MCP_URL` on the Vercel project
 when it provisions the dashboard, and `npm run build` bakes it into the page
@@ -80,7 +81,10 @@ the code or a log.
   id in `localStorage` (the theme switch keeps the theme there too) and, while the user is on the HYROS sign-in page, its
   state and PKCE verifier in `sessionStorage`.
 - **Read paths only.** `READ_PATHS` in `src/core/api.js` is the list; anything
-  else fails with `not_allowed` before a request is made.
+  else fails with `not_allowed` before a request is made. The one write is
+  `ctx.data.updatePlatformAds` (`docs/RECIPES.md`, "Ad set status and
+  budget"): a view sends it only when the user asks for it, after a confirm
+  step in the page, and reads the ad sets back with `ctx.data.platformAds`.
 - **What the HYROS iframe sandbox blocks:** no `alert`, `confirm` or `prompt`
   (they do nothing), no downloads (no `allow-downloads`). `localStorage` only
   inside `try/catch`: the frame is partitioned and Safari can block it.

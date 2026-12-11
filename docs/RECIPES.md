@@ -19,9 +19,10 @@ disagree, the docs win.
   "showing newest N rows" instead of presenting the table as complete. With
   `call`, send `pageSize` yourself.
 - Only paths in `READ_PATHS` (`src/core/api.js`) can be called; anything
-  else fails with `not_allowed` before a request is made. The one exception
-  is `ctx.data.report` (see "Report by groupBy"): it POSTs to
-  `/reports/generate` and no other path.
+  else fails with `not_allowed` before a request is made. Two exceptions:
+  `ctx.data.report` (see "Report by groupBy") POSTs to `/reports/generate`,
+  and `ctx.data.updatePlatformAds` (see "Ad set status and budget") PUTs
+  to `/ads/platform`, the one write the dashboard may make.
 - Parameters are flat (`{ fromDate, emails }`), sent in the query string. An
   array goes as one comma-separated parameter; `null` and `undefined` are
   left out. Enum casing is per path and matched exactly: `/attribution`
@@ -624,3 +625,80 @@ salaries), on top of ad spend. No template tab reads them yet.
   active day inside the range, a `ONE_TIME` cost once, on the day of its
   `startDate`, and a `MONTHLY` cost never (the API still lists it). Use the
   same rule, or the view disagrees with the HYROS Report.
+
+## Ad set status and budget
+
+The one write the dashboard may make: pause or activate Meta ad sets, and
+set their daily budget, as the budget and status columns of the HYROS
+report screens do. A read next to it shows each ad set as it is on Meta
+right now. No template tab uses them yet.
+
+```js
+// What the ad sets are on Meta now, in the order asked.
+const before = await ctx.data.platformAds(['120210000000000001', '120210000000000002']);
+// [{ adSourceId, status: 'ACTIVE', dailyBudget: 25, todaySpend: 3.1, currency: 'USD' }, ...]
+
+await ctx.data.updatePlatformAds([
+  { adSourceId: '120210000000000001', status: 'PAUSED' },
+  { adSourceId: '120210000000000002', status: 'ACTIVE', dailyBudget: 50 },
+]);
+// { result: 'OK', request_id: '...' }: sent to Meta. Read them back to see what Meta applied.
+const after = await ctx.data.platformAds(['120210000000000001', '120210000000000002']);
+```
+
+- `adSourceId` is the ad set's `adSource.adSourceId`. List the ad sets from
+  `ctx.data.sources()`, keeping the rows whose `adSource.platform` is
+  `FACEBOOK`: that list holds every ad set, paused ones and ones that never
+  spent included. GET `/attribution` (`facebook_adset` rows, Report step 3)
+  has the same ids but leaves out the ad sets without activity in its
+  range, so a list built from it misses the ad sets a user most likely wants
+  to activate; use it to add spend and revenue next to the list. Only Meta
+  ad sets: an ad (`facebook_ad`), a campaign or another platform's source
+  is refused.
+- `platformAds(adSourceIds)` reads up to 50 ad sets live from Meta (a
+  repeated id is read once): `status` is the ad set's own setting, `ACTIVE`,
+  `PAUSED`, `REMOVED` (deleted on Meta) or `OTHER` (archived, anything
+  else), not whether it delivers: an `ACTIVE` ad set in a paused campaign
+  spends nothing. `dailyBudget` is `null` when the ad set has no budget of
+  its own, because its campaign holds it. `dailyBudget` and `todaySpend` are
+  in `currency`, the ad account's; today is the ad account's day, and
+  `todaySpend` can trail Meta Ads Manager by some minutes. If Meta does not
+  answer for any id, the whole read fails naming the ids and Meta's reason.
+  Every call reaches Meta: never put it in `ctx.data.cached`, and read on
+  demand (when the view opens, after a send), not on a timer.
+- `status` is `ACTIVE` or `PAUSED` and always required in an update: to
+  change only the budget, send the status `platformAds` reads. `dailyBudget`
+  is optional, in the ad account's currency, above zero; left out, the
+  budget does not change. Prefill the controls with what `platformAds` read.
+- At most 50 ad sets per call. HYROS validates an update as a whole: one
+  bad item and nothing is sent. Split a longer list yourself, one call at a
+  time, and tell the user which part failed.
+- `OK` means HYROS passed the update on to Meta, not that Meta applied it.
+  Meta declines, without HYROS hearing of it, a `dailyBudget` on an ad set
+  whose campaign holds the budget (`dailyBudget: null` in `platformAds`;
+  its `status` is dropped too, so send only the status for those), a budget
+  under Meta's minimum for the currency, and may decline a second change to
+  the same ad set within 30 seconds. So after a send, read the ad sets back
+  with `platformAds` and show what Meta has: "applied" when it matches what
+  was sent, "not applied by Meta" when it does not. Keep the control
+  disabled for 30 seconds after a send.
+- Ask before sending, inside the page (a confirm step next to the control):
+  `confirm()` does nothing in the HYROS frame. A write changes live ad
+  spend, so never send one on load, on a timer, or for rows the user did not
+  pick.
+- Errors, as the API client throws them: bad input fails with `bad_request`
+  before any request. A 400 carries HYROS's message: `Ad sources not
+  found: <ids>`, `Only Meta ad sources are supported: <ids>`, `No Meta
+  integration found for the ad account of: <ids>`; for an update, what Meta
+  answered when it rejected the whole update, and for a read `Could not
+  read the ads from Meta: <id> (<reason>)`. `forbidden` (403) means the
+  login may not see or change ads, or HYROS is older than these calls.
+- Nothing in `ctx.data` caches a status or a budget, so there is nothing to
+  invalidate after a send. Report numbers (spend) change only as Meta spends.
+- The dashboard editor's credential may read with `platformAds` but cannot
+  update: the change is checked on the deployed dashboard, never from the
+  editor.
+- `npm run dev` plays both: the mock's ad sets `as-1`..`as-3` start as
+  `scripts/mock-api.mjs` sets them, an update changes what the read
+  returns, and `as-2` (its campaign holds the budget) answers OK to a
+  budget and keeps it unchanged, as Meta does.

@@ -1,6 +1,7 @@
 /**
  * Mock HYROS customer API: answers the read paths of `/api/v1.0` with
- * synthetic payloads in the shapes the real API returns.
+ * synthetic payloads in the shapes the real API returns, and the one write
+ * the dashboard credential may make, PUT `/ads/platform`.
  *
  *   node scripts/mock-api.mjs            # listens on :4322, base url http://127.0.0.1:4322/api/v1.0
  *
@@ -8,9 +9,10 @@
  * missing bearer or the token `dead-token` answers 401 with a plain-text
  * `Unauthorized`, the way the real API does.
  *
- * Every request is logged in `calls` as { path, params, token } so a test can
+ * Every request is logged in `calls` as { path, params, token, account } so a test can
  * assert WHAT the client asked for and with which credential. `params` holds
- * the query string as sent; `list(params.x)` splits an array parameter.
+ * the query string as sent; `list(params.x)` splits an array parameter. A
+ * write also carries `method` and `body`, the JSON it sent.
  *
  * The exported `mock` control object lets a test bend the server the way the
  * real one misbehaves (api-docs.hyros.com): HTTP 429 with `Retry-After`,
@@ -24,14 +26,21 @@ const BASE = '/api/v1.0';
 export const calls = [];
 
 /** A 400 the way the API answers a request it rejects: `{ result: 'ERROR', message: [...] }`. */
-class BadRequest extends Error {}
+class BadRequest extends Error {
+  /** `messages`: one message, or the list of violations a write answers at once. */
+  constructor(messages) {
+    super(Array.isArray(messages) ? messages.join(' ') : messages);
+    if (Array.isArray(messages)) this.violations = messages;
+  }
+}
 
 /** An array parameter: one value, comma-separated, as the API reads it. */
 export const list = (value) => (value ? String(value).split(',') : []);
 
 /**
  * Test controls. Everything resets with `mock.reset()`.
- *   mock.failNext({ path, status, body, retryAfter, times })  HTTP-level failure(s) for the next call(s)
+ *   mock.failNext({ path, method, status, body, retryAfter, times })  HTTP-level failure(s) for the
+ *       next call(s); `method` ('GET', 'PUT') tells apart the read and the write of /ads/platform
  *   mock.pages(path, n, size)     serve n pages of `size` rows with nextPageId
  *   mock.expireCursorOn(path)     400 "pageId ... expired" as soon as a pageId is sent
  *   mock.latencyMs = 4000         delay every call (number) or per path ({ '/leads': ms })
@@ -42,7 +51,22 @@ export const list = (value) => (value ? String(value).split(',') : []);
  *   mock.now = Date.parse('2026-09-14T12:00:00Z')   the mock's clock for the
  *       report's "cannot be in the future" check (null = the real clock);
  *       kept across reset() so a test sets it once next to its build `now`
+ *   mock.adUpdates                every ad set item a PUT /ads/platform
+ *       accepted, in order ({ adSourceId, status, dailyBudget? }); read only
+ *   mock.platformAds              each Meta ad set as GET /ads/platform reads it,
+ *       by id ({ status, dailyBudget, todaySpend }); an accepted update changes it,
+ *       except a budget on an ad set without one of its own (as-2, whose campaign
+ *       holds the budget), which Meta declines whole, as it really does
  */
+/** The Meta ad sets as they start on "Meta": as-2's campaign holds its budget. */
+function initialPlatformAds() {
+  return {
+    'as-1': { status: 'ACTIVE', dailyBudget: 50, todaySpend: 12.4 },
+    'as-2': { status: 'ACTIVE', dailyBudget: null, todaySpend: 31 },
+    'as-3': { status: 'PAUSED', dailyBudget: 20, todaySpend: 0 },
+  };
+}
+
 export const mock = {
   failures: [],
   paged: {},
@@ -52,12 +76,16 @@ export const mock = {
   timezone: null,
   clients: ['client-1'],
   now: null,
+  adUpdates: [],
+  platformAds: initialPlatformAds(),
   failNext(spec) { this.failures.push({ times: 1, ...spec }); },
   pages(path, n, size = 250) { this.paged[path] = { n, size }; },
   expireCursorOn(path) { this.expiredCursors.add(path); },
   reset() {
     this.failures = []; this.paged = {}; this.expiredCursors = new Set();
     this.latencyMs = 0; this.adAccounts = null; this.timezone = null; this.clients = ['client-1'];
+    this.adUpdates = [];
+    this.platformAds = initialPlatformAds();
   },
 };
 
@@ -172,6 +200,7 @@ const ROUTES = {
     accessibleAccounts: [],
   } }),
   '/ad-accounts': () => ({ result: adAccounts() }),
+  '/ads/platform': (q) => getPlatformAds(q),
   '/sources': (q) => {
     const rows = [
       ...ADSETS.map((a) => ({
@@ -302,6 +331,78 @@ const ROUTES = {
   },
 };
 
+// /ads/platform, checked the way HYROS checks it. The PUT checks every item
+// first (all the violations in one 400); both then check each id against the
+// account's sources, which must be Meta ad sets. Ads are not sources, so
+// `ad-1` is "not found". Of Meta's silent declines only the campaign budget
+// one is played (see mock.platformAds); HYROS answers OK to it all the same.
+const AD_STATUSES = ['ACTIVE', 'PAUSED'];
+const AD_UPDATE_FIELDS = ['adSourceId', 'status', 'dailyBudget'];
+let adRequests = 0;
+
+function checkMetaAdSources(ids) {
+  const platformById = new Map(ROUTES['/sources']({}).result.map((source) => [source.adSource.adSourceId, source.adSource.platform]));
+  const notFound = ids.filter((id) => !platformById.has(id));
+  if (notFound.length) throw new BadRequest(`Ad sources not found: ${notFound.join(', ')}`);
+  const notMeta = ids.filter((id) => platformById.get(id) !== 'FACEBOOK');
+  if (notMeta.length) throw new BadRequest(`Only Meta ad sources are supported: ${notMeta.join(', ')}`);
+}
+
+function getPlatformAds(q) {
+  const unknown = Object.keys(q).filter((k) => k !== 'adSourceIds');
+  if (unknown.length) throw new BadRequest(`Unknown parameters: ${unknown.join(', ')}`);
+  const ids = [...new Set(list(q.adSourceIds).filter(Boolean))];
+  if (!ids.length) throw new BadRequest('Missing required parameter: adSourceIds');
+  if (ids.length > 50) throw new BadRequest('The maximum number of adSourceIds to be provided is 50');
+  checkMetaAdSources(ids);
+  adRequests += 1;
+  return {
+    request_id: `mock-platform-ads-${adRequests}`,
+    result: ids.map((id) => {
+      const ad = mock.platformAds[id] || { status: 'PAUSED', dailyBudget: null, todaySpend: 0 };
+      return { adSourceId: id, status: ad.status, dailyBudget: ad.dailyBudget, todaySpend: ad.todaySpend, currency: 'USD' };
+    }),
+  };
+}
+
+function updatePlatformAds(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequest('Missing required field: ads');
+  const unknown = Object.keys(body).filter((k) => k !== 'ads');
+  if (unknown.length) throw new BadRequest(`Unknown fields: ${unknown.join(', ')}`);
+  const { ads } = body;
+  if (!Array.isArray(ads) || !ads.length) throw new BadRequest('Missing required field: ads');
+  const violations = [];
+  if (ads.length > 50) violations.push('The maximum number of ads to be provided for update is 50');
+  ads.forEach((ad, i) => {
+    const at = `ads[${i}]`;
+    if (!ad || typeof ad !== 'object' || Array.isArray(ad)) { violations.push(`Missing required field: ${at}`); return; }
+    const extra = Object.keys(ad).filter((k) => !AD_UPDATE_FIELDS.includes(k));
+    if (extra.length) violations.push(`Unknown fields: ${extra.map((k) => `${at}.${k}`).join(', ')}`);
+    if (typeof ad.adSourceId !== 'string' || !ad.adSourceId.trim()) violations.push(`Missing required field: ${at}.adSourceId`);
+    if (ad.status === undefined || ad.status === null || ad.status === '') violations.push(`Missing required field: ${at}.status`);
+    else if (!AD_STATUSES.includes(ad.status)) violations.push(`Invalid ${at}.status '${ad.status}'. Accepted values: ${AD_STATUSES.join(', ')}`);
+    if (ad.dailyBudget !== undefined && ad.dailyBudget !== null && !(typeof ad.dailyBudget === 'number' && ad.dailyBudget > 0)) {
+      violations.push(`${at}.dailyBudget must be greater than zero`);
+    }
+  });
+  if (violations.length) throw new BadRequest(violations);
+  checkMetaAdSources([...new Set(ads.map((ad) => ad.adSourceId))]);
+
+  for (const { adSourceId, status, dailyBudget } of ads) {
+    mock.adUpdates.push({ adSourceId, status, ...(dailyBudget != null ? { dailyBudget } : {}) });
+    const ad = mock.platformAds[adSourceId];
+    if (!ad || (dailyBudget != null && ad.dailyBudget === null)) continue;
+    ad.status = status;
+    if (dailyBudget != null) ad.dailyBudget = dailyBudget;
+  }
+  adRequests += 1;
+  return { request_id: `mock-ad-update-${adRequests}`, result: 'OK' };
+}
+
+const WRITES = {
+  'PUT /ads/platform': updatePlatformAds,
+};
+
 /**
  * Pagination the way the documented list endpoints do it: `pageId` from the
  * previous `nextPageId`, absent on the last page, a 400 for a cursor the
@@ -324,8 +425,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const latencyFor = (path) => (typeof mock.latencyMs === 'number' ? mock.latencyMs : (mock.latencyMs?.[path] || 0));
 
 /** An injected HTTP-level failure for this call, consumed from the queue. */
-function takeFailure(path) {
-  const i = mock.failures.findIndex((f) => !f.path || f.path === path);
+function takeFailure(path, method = 'GET') {
+  const i = mock.failures.findIndex((f) => (!f.path || f.path === path) && (!f.method || f.method === method));
   if (i < 0) return null;
   const f = mock.failures[i];
   if (f.times <= 1) mock.failures.splice(i, 1); else f.times -= 1;
@@ -336,6 +437,16 @@ const bearerOf = (req) => {
   const raw = String(req.headers.authorization || '');
   return raw.startsWith('Bearer ') ? raw.slice(7) : null;
 };
+
+const readBody = (req) => new Promise((resolve, reject) => {
+  const chunks = [];
+  req.on('data', (chunk) => chunks.push(chunk));
+  req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  req.on('error', reject);
+});
+
+/** A 400 body: one message, or every violation of a write. */
+const badRequestBody = (err) => ({ result: 'ERROR', message: Array.isArray(err.violations) ? err.violations : [err.message] });
 
 const json = (res, status, body, headers = {}) => {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
@@ -351,7 +462,7 @@ export function startMock(port = PORT) {
       res.writeHead(401, { 'content-type': 'text/plain' });
       return res.end('Unauthorized');
     }
-    if (req.method !== 'GET') return json(res, 403, { result: 'ERROR', message: ['This credential can only read.'] });
+    if (req.method !== 'GET') return write(req, res, path, token);
     const fn = path && ROUTES[path];
     if (!fn) return json(res, 404, { result: 'ERROR', message: [`No route ${url.pathname}`] });
 
@@ -382,10 +493,38 @@ export function startMock(port = PORT) {
     try {
       return json(res, 200, paginate(path, q, fn(q)));
     } catch (err) {
-      if (err instanceof BadRequest) return json(res, 400, { result: 'ERROR', message: [err.message] });
+      if (err instanceof BadRequest) return json(res, 400, badRequestBody(err));
       throw err;
     }
   });
+
+  /** The one write; any other non-GET is refused the way HYROS refuses the dashboard credential. */
+  async function write(req, res, path, token) {
+    const fn = path && WRITES[`${req.method} ${path}`];
+    if (!fn) return json(res, 403, { result: 'ERROR', message: ['This credential can only read.'] });
+    const raw = await readBody(req);
+    let body;
+    try { body = raw ? JSON.parse(raw) : null; } catch { return json(res, 400, { result: 'ERROR', message: ['The request body is not valid JSON'] }); }
+    const account = req.headers['accessible-account-id'] ?? null;
+    calls.push({ path, params: {}, token, account, method: req.method, body });
+    if (account !== null && !mock.clients.includes(account)) {
+      return json(res, 403, { result: 'ERROR', message: [`Not authorized: account ${account} is not one of your connected client accounts.`] });
+    }
+    const failure = takeFailure(path, req.method);
+    if (failure) {
+      const headers = failure.retryAfter != null ? { 'retry-after': String(failure.retryAfter) } : {};
+      return json(res, failure.status || 500, failure.body ?? { result: 'ERROR', message: [`injected HTTP ${failure.status || 500}`] }, headers);
+    }
+    const latency = latencyFor(path);
+    if (latency) await sleep(latency);
+    try {
+      return json(res, 200, fn(body));
+    } catch (err) {
+      if (err instanceof BadRequest) return json(res, 400, badRequestBody(err));
+      throw err;
+    }
+  }
+
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
 }
 

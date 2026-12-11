@@ -37,6 +37,14 @@ function fakeApi({ adAccountPages = 1 } = {}) {
       calls.push({ name: 'report', args: configuration, opts });
       return { rows: [], totals: null, totalRows: 0 };
     },
+    getPlatformAds: async (ids, opts) => {
+      calls.push({ name: 'getPlatformAds', args: ids, opts });
+      return [{ adSourceId: ids[0], status: 'PAUSED' }];
+    },
+    updatePlatformAds: async (ads, opts) => {
+      calls.push({ name: 'updatePlatformAds', args: ads, opts });
+      return { result: 'OK' };
+    },
   };
 }
 
@@ -226,10 +234,13 @@ test('with accountId every call, getters and passthroughs alike, reads that clie
   await data.stages();
   await data.paged('/leads', {}, { maxPages: 1 });
   await data.report({ groupBy: 'TRAFFIC_SOURCE' }, { pollMs: 0 });
-  assert.ok(api.calls.length >= 6);
+  await data.platformAds(['1']);
+  await data.updatePlatformAds([{ adSourceId: '1', status: 'PAUSED' }], { timeoutMs: 5000 });
+  assert.ok(api.calls.length >= 8);
   for (const call of api.calls) assert.equal(call.opts?.account, 'client-1', call.name);
   // The caller's own options survive next to the account.
   assert.equal(api.calls.find((c) => c.name === '/ad-accounts').opts.maxPages, 4);
+  assert.equal(api.calls.find((c) => c.name === 'updatePlatformAds').opts.timeoutMs, 5000);
 });
 
 test('without accountId no call names an account', async () => {
@@ -238,5 +249,26 @@ test('without accountId no call names an account', async () => {
   assert.equal(data.accountId, null);
   await data.account();
   await data.adAccounts();
+  await data.platformAds(['1']);
+  await data.updatePlatformAds([{ adSourceId: '1', status: 'PAUSED' }]);
   for (const call of api.calls) assert.equal(call.opts?.account, undefined, call.name);
+});
+
+test('updatePlatformAds passes the ads through and leaves every cached getter in place', async () => {
+  const api = fakeApi();
+  const data = createData({ api });
+  await data.account();
+  const ads = [{ adSourceId: '1', status: 'ACTIVE', dailyBudget: 20 }];
+  assert.deepEqual(await data.updatePlatformAds(ads), { result: 'OK' });
+  assert.equal(api.calls.find((c) => c.name === 'updatePlatformAds').args, ads);
+  await data.account();
+  assert.equal(api.calls.filter((c) => c.name === '/user-info').length, 1);
+});
+
+test('platformAds reads live every time: never cached, so a view sees its update', async () => {
+  const api = fakeApi();
+  const data = createData({ api });
+  assert.deepEqual(await data.platformAds(['1']), [{ adSourceId: '1', status: 'PAUSED' }]);
+  await data.platformAds(['1']);
+  assert.equal(api.calls.filter((c) => c.name === 'getPlatformAds').length, 2);
 });
