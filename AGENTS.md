@@ -82,9 +82,9 @@ the code or a log.
   state and PKCE verifier in `sessionStorage`.
 - **Read paths only.** `READ_PATHS` in `src/core/api.js` is the list; anything
   else fails with `not_allowed` before a request is made. The one write is
-  `ctx.data.updateAdBudgetStatus` (`docs/RECIPES.md`, "Ad set status and
+  `ctx.data.updatePlatformAds` (`docs/RECIPES.md`, "Ad set status and
   budget"): a view sends it only when the user asks for it, after a confirm
-  step in the page.
+  step in the page, and reads the ad sets back with `ctx.data.platformAds`.
 - **What the HYROS iframe sandbox blocks:** no `alert`, `confirm` or `prompt`
   (they do nothing), no downloads (no `allow-downloads`). `localStorage` only
   inside `try/catch`: the frame is partitioned and Safari can block it.

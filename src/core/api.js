@@ -4,7 +4,7 @@
  * Every call is a GET with its arguments in the query string, except two:
  * runReport POSTs /reports/generate (starts a report, changes no data) and
  * reads it with GET /reports/poll/{id}, a read path like the others; and
- * updateAdBudgetStatus PUTs /ads/budget-status, the one write the dashboard
+ * updatePlatformAds PUTs /ads/platform, the one write the dashboard
  * credential may make (the status and daily budget of Meta ad sets). Auth is
  * `Authorization: Bearer <token>`, the short-lived token from auth.js (handed
  * over by HYROS or from the HYROS sign-in); never an `API-Key`. The token
@@ -70,6 +70,7 @@ export const READ_PATHS = Object.freeze([
   '/subscriptions',
   '/custom-costs',
   '/reports/poll/{id}',
+  '/ads/platform',
 ]);
 const READ_PATH_SET = new Set(READ_PATHS);
 
@@ -94,8 +95,8 @@ function checkAccount(account) {
 /** The only POST: runReport starts a report with it. Not a read path, so get() refuses it. */
 const REPORT_GENERATE = '/reports/generate';
 
-/** The only write, a PUT: updateAdBudgetStatus sends it. Not a read path, so get() refuses it. */
-const ADS_BUDGET_STATUS = '/ads/budget-status';
+/** The only write, a PUT: updatePlatformAds sends it. GET on the same path is the read getPlatformAds makes. */
+const ADS_PLATFORM = '/ads/platform';
 
 /** Waits before the first and second retry of a 429 that carries no Retry-After. */
 export const RATE_LIMIT_WAITS_MS = Object.freeze([1000, 2000]);
@@ -470,7 +471,7 @@ export async function runReport(configuration, { pollMs = REPORT_POLL_MS, maxMs 
   }
 }
 
-/** The statuses updateAdBudgetStatus may set, and how many ad sets one call takes. */
+/** The statuses updatePlatformAds may set, and how many ad sets one call takes or getPlatformAds reads. */
 export const AD_STATUSES = Object.freeze(['ACTIVE', 'PAUSED']);
 export const MAX_AD_UPDATES = 50;
 
@@ -496,22 +497,24 @@ function checkAdUpdates(ads) {
 
 /**
  * Set the status, and optionally the daily budget, of Meta ad sets
- * (PUT /ads/budget-status with `{ ads: [{ adSourceId, status, dailyBudget? }] }`).
- * `adSourceId` is the ad set's `adSource.adSourceId` (the `id` of a
- * `facebook_adset` attribution row); ads and other platforms are refused by
- * HYROS, as are ad accounts without a Meta integration. Answers the body,
- * `{ result: 'OK', request_id }`. The dashboard editor's credential is
- * refused (403): only the page itself may send it.
+ * (PUT /ads/platform with `{ ads: [{ adSourceId, status, dailyBudget? }] }`).
+ * `adSourceId` is the ad set's `adSource.adSourceId` as GET /sources lists it;
+ * ads and other platforms are refused by HYROS, as are ad accounts without a
+ * Meta integration. Answers the body, `{ result: 'OK', request_id }`. The
+ * dashboard editor's credential is refused (403): only the page itself may
+ * send it.
  *
  * OK means HYROS passed the update on to Meta, not that Meta applied it:
  * Meta declines a budget on an ad set whose campaign holds the budget (and
- * the status with it), and a second change to the same ad set within 30 s.
- * Bad input fails with 'bad_request' before any request; only the three
- * fields are sent, since HYROS rejects unknown ones. Never shared in flight;
- * a resend after a lost answer (401, 429, a fallback host) sets the same
- * values again. `account` writes on a client account, as in get().
+ * the status with it), a budget under its minimum, and may decline a second
+ * change to the same ad set within 30 s. Read the ad sets back with
+ * getPlatformAds to confirm. Bad input fails with 'bad_request' before any
+ * request; only the three fields are sent, since HYROS rejects unknown ones.
+ * Never shared in flight; a resend after a lost answer (401, 429, a fallback
+ * host) sets the same values again. `account` writes on a client account, as
+ * in get().
  */
-export async function updateAdBudgetStatus(ads, { timeoutMs = DEFAULT_TIMEOUT_MS, account = null } = {}) {
+export async function updatePlatformAds(ads, { timeoutMs = DEFAULT_TIMEOUT_MS, account = null } = {}) {
   if (!cfg) throw new ApiError('The HYROS API client is not configured', null, 'NO_TOKEN');
   const bad = checkAdUpdates(ads);
   if (bad) throw new ApiError(bad, null, 'bad_request');
@@ -520,5 +523,27 @@ export async function updateAdBudgetStatus(ads, { timeoutMs = DEFAULT_TIMEOUT_MS
   const payload = {
     ads: ads.map(({ adSourceId, status, dailyBudget }) => ({ adSourceId, status, ...(dailyBudget != null ? { dailyBudget } : {}) })),
   };
-  return send(ADS_BUDGET_STATUS, timeoutMs, payload, account, 'PUT').then(bodyOf(ADS_BUDGET_STATUS));
+  return send(ADS_PLATFORM, timeoutMs, payload, account, 'PUT').then(bodyOf(ADS_PLATFORM));
+}
+
+/**
+ * Read Meta ad sets as they are on Meta right now (GET /ads/platform):
+ * `[{ adSourceId, status, dailyBudget, todaySpend, currency }]`, one per
+ * distinct id, in the order asked. `status` is the ad set's own setting
+ * (ACTIVE, PAUSED, REMOVED when deleted on Meta, OTHER for anything else),
+ * not whether it delivers: an ACTIVE ad set in a paused campaign spends
+ * nothing. `dailyBudget` is null when the ad set has no budget of its own
+ * (its campaign holds it). Money is in `currency`, the ad account's, and
+ * today is the ad account's day. Same ids and refusals as updatePlatformAds;
+ * if Meta does not answer for any id, the whole read fails with Meta's
+ * reason. Every call reaches Meta: never cache it, read it again to see a
+ * change. The editor's credential may read it.
+ */
+export async function getPlatformAds(adSourceIds, { timeoutMs = DEFAULT_TIMEOUT_MS, account = null } = {}) {
+  if (!Array.isArray(adSourceIds) || !adSourceIds.length) throw new ApiError('Missing required parameter: adSourceIds', null, 'bad_request');
+  if (adSourceIds.some((id) => typeof id !== 'string' || !id.trim())) throw new ApiError('Invalid adSourceIds: every id must be a non-empty string', null, 'bad_request');
+  const ids = [...new Set(adSourceIds)];
+  if (ids.length > MAX_AD_UPDATES) throw new ApiError(`The maximum number of adSourceIds to be provided is ${MAX_AD_UPDATES}`, null, 'bad_request');
+  const body = await get(ADS_PLATFORM, { adSourceIds: ids }, { timeoutMs, account });
+  return Array.isArray(body?.result) ? body.result : [];
 }

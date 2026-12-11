@@ -3,7 +3,7 @@
 A per-account dashboard. It reads the account's data straight from the HYROS
 customer API (`/api/v1.0`) in the browser, with a read-only credential that lives in memory for the
 life of the page. Its one write is the status and daily budget of Meta ad sets
-(`ctx.data.updateAdBudgetStatus`, `docs/RECIPES.md`). It gets that credential one of two ways:
+(`ctx.data.updatePlatformAds`, `docs/RECIPES.md`). It gets that credential one of two ways:
 
 - **Inside HYROS** (an iframe): HYROS hands it a short-lived token over
   `postMessage`.

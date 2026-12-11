@@ -1,7 +1,7 @@
 /**
  * Mock HYROS customer API: answers the read paths of `/api/v1.0` with
  * synthetic payloads in the shapes the real API returns, and the one write
- * the dashboard credential may make, PUT `/ads/budget-status`.
+ * the dashboard credential may make, PUT `/ads/platform`.
  *
  *   node scripts/mock-api.mjs            # listens on :4322, base url http://127.0.0.1:4322/api/v1.0
  *
@@ -39,7 +39,8 @@ export const list = (value) => (value ? String(value).split(',') : []);
 
 /**
  * Test controls. Everything resets with `mock.reset()`.
- *   mock.failNext({ path, status, body, retryAfter, times })  HTTP-level failure(s) for the next call(s)
+ *   mock.failNext({ path, method, status, body, retryAfter, times })  HTTP-level failure(s) for the
+ *       next call(s); `method` ('GET', 'PUT') tells apart the read and the write of /ads/platform
  *   mock.pages(path, n, size)     serve n pages of `size` rows with nextPageId
  *   mock.expireCursorOn(path)     400 "pageId ... expired" as soon as a pageId is sent
  *   mock.latencyMs = 4000         delay every call (number) or per path ({ '/leads': ms })
@@ -50,9 +51,22 @@ export const list = (value) => (value ? String(value).split(',') : []);
  *   mock.now = Date.parse('2026-09-14T12:00:00Z')   the mock's clock for the
  *       report's "cannot be in the future" check (null = the real clock);
  *       kept across reset() so a test sets it once next to its build `now`
- *   mock.adUpdates                every ad set item a PUT /ads/budget-status
+ *   mock.adUpdates                every ad set item a PUT /ads/platform
  *       accepted, in order ({ adSourceId, status, dailyBudget? }); read only
+ *   mock.platformAds              each Meta ad set as GET /ads/platform reads it,
+ *       by id ({ status, dailyBudget, todaySpend }); an accepted update changes it,
+ *       except a budget on an ad set without one of its own (as-2, whose campaign
+ *       holds the budget), which Meta declines whole, as it really does
  */
+/** The Meta ad sets as they start on "Meta": as-2's campaign holds its budget. */
+function initialPlatformAds() {
+  return {
+    'as-1': { status: 'ACTIVE', dailyBudget: 50, todaySpend: 12.4 },
+    'as-2': { status: 'ACTIVE', dailyBudget: null, todaySpend: 31 },
+    'as-3': { status: 'PAUSED', dailyBudget: 20, todaySpend: 0 },
+  };
+}
+
 export const mock = {
   failures: [],
   paged: {},
@@ -63,6 +77,7 @@ export const mock = {
   clients: ['client-1'],
   now: null,
   adUpdates: [],
+  platformAds: initialPlatformAds(),
   failNext(spec) { this.failures.push({ times: 1, ...spec }); },
   pages(path, n, size = 250) { this.paged[path] = { n, size }; },
   expireCursorOn(path) { this.expiredCursors.add(path); },
@@ -70,6 +85,7 @@ export const mock = {
     this.failures = []; this.paged = {}; this.expiredCursors = new Set();
     this.latencyMs = 0; this.adAccounts = null; this.timezone = null; this.clients = ['client-1'];
     this.adUpdates = [];
+    this.platformAds = initialPlatformAds();
   },
 };
 
@@ -184,6 +200,7 @@ const ROUTES = {
     accessibleAccounts: [],
   } }),
   '/ad-accounts': () => ({ result: adAccounts() }),
+  '/ads/platform': (q) => getPlatformAds(q),
   '/sources': (q) => {
     const rows = [
       ...ADSETS.map((a) => ({
@@ -314,16 +331,41 @@ const ROUTES = {
   },
 };
 
-// PUT /ads/budget-status, checked the way HYROS checks it: every item first
-// (all the violations in one 400), then each id against the account's sources,
-// which must be Meta ad sets. Ads are not sources, so `ad-1` is "not found".
-// Meta's own silent declines (a budget under a campaign budget, a second
-// change within 30 s) are not played: HYROS cannot see them either.
+// /ads/platform, checked the way HYROS checks it. The PUT checks every item
+// first (all the violations in one 400); both then check each id against the
+// account's sources, which must be Meta ad sets. Ads are not sources, so
+// `ad-1` is "not found". Of Meta's silent declines only the campaign budget
+// one is played (see mock.platformAds); HYROS answers OK to it all the same.
 const AD_STATUSES = ['ACTIVE', 'PAUSED'];
 const AD_UPDATE_FIELDS = ['adSourceId', 'status', 'dailyBudget'];
 let adRequests = 0;
 
-function updateAdBudgetStatus(body) {
+function checkMetaAdSources(ids) {
+  const platformById = new Map(ROUTES['/sources']({}).result.map((source) => [source.adSource.adSourceId, source.adSource.platform]));
+  const notFound = ids.filter((id) => !platformById.has(id));
+  if (notFound.length) throw new BadRequest(`Ad sources not found: ${notFound.join(', ')}`);
+  const notMeta = ids.filter((id) => platformById.get(id) !== 'FACEBOOK');
+  if (notMeta.length) throw new BadRequest(`Only Meta ad sources are supported: ${notMeta.join(', ')}`);
+}
+
+function getPlatformAds(q) {
+  const unknown = Object.keys(q).filter((k) => k !== 'adSourceIds');
+  if (unknown.length) throw new BadRequest(`Unknown parameters: ${unknown.join(', ')}`);
+  const ids = [...new Set(list(q.adSourceIds).filter(Boolean))];
+  if (!ids.length) throw new BadRequest('Missing required parameter: adSourceIds');
+  if (ids.length > 50) throw new BadRequest('The maximum number of adSourceIds to be provided is 50');
+  checkMetaAdSources(ids);
+  adRequests += 1;
+  return {
+    request_id: `mock-platform-ads-${adRequests}`,
+    result: ids.map((id) => {
+      const ad = mock.platformAds[id] || { status: 'PAUSED', dailyBudget: null, todaySpend: 0 };
+      return { adSourceId: id, status: ad.status, dailyBudget: ad.dailyBudget, todaySpend: ad.todaySpend, currency: 'USD' };
+    }),
+  };
+}
+
+function updatePlatformAds(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequest('Missing required field: ads');
   const unknown = Object.keys(body).filter((k) => k !== 'ads');
   if (unknown.length) throw new BadRequest(`Unknown fields: ${unknown.join(', ')}`);
@@ -344,23 +386,21 @@ function updateAdBudgetStatus(body) {
     }
   });
   if (violations.length) throw new BadRequest(violations);
-
-  const platformById = new Map(ROUTES['/sources']({}).result.map((source) => [source.adSource.adSourceId, source.adSource.platform]));
-  const ids = [...new Set(ads.map((ad) => ad.adSourceId))];
-  const notFound = ids.filter((id) => !platformById.has(id));
-  if (notFound.length) throw new BadRequest(`Ad sources not found: ${notFound.join(', ')}`);
-  const notMeta = ids.filter((id) => platformById.get(id) !== 'FACEBOOK');
-  if (notMeta.length) throw new BadRequest(`Only Meta ad sources can be updated: ${notMeta.join(', ')}`);
+  checkMetaAdSources([...new Set(ads.map((ad) => ad.adSourceId))]);
 
   for (const { adSourceId, status, dailyBudget } of ads) {
     mock.adUpdates.push({ adSourceId, status, ...(dailyBudget != null ? { dailyBudget } : {}) });
+    const ad = mock.platformAds[adSourceId];
+    if (!ad || (dailyBudget != null && ad.dailyBudget === null)) continue;
+    ad.status = status;
+    if (dailyBudget != null) ad.dailyBudget = dailyBudget;
   }
   adRequests += 1;
   return { request_id: `mock-ad-update-${adRequests}`, result: 'OK' };
 }
 
 const WRITES = {
-  'PUT /ads/budget-status': updateAdBudgetStatus,
+  'PUT /ads/platform': updatePlatformAds,
 };
 
 /**
@@ -385,8 +425,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const latencyFor = (path) => (typeof mock.latencyMs === 'number' ? mock.latencyMs : (mock.latencyMs?.[path] || 0));
 
 /** An injected HTTP-level failure for this call, consumed from the queue. */
-function takeFailure(path) {
-  const i = mock.failures.findIndex((f) => !f.path || f.path === path);
+function takeFailure(path, method = 'GET') {
+  const i = mock.failures.findIndex((f) => (!f.path || f.path === path) && (!f.method || f.method === method));
   if (i < 0) return null;
   const f = mock.failures[i];
   if (f.times <= 1) mock.failures.splice(i, 1); else f.times -= 1;
@@ -470,7 +510,7 @@ export function startMock(port = PORT) {
     if (account !== null && !mock.clients.includes(account)) {
       return json(res, 403, { result: 'ERROR', message: [`Not authorized: account ${account} is not one of your connected client accounts.`] });
     }
-    const failure = takeFailure(path);
+    const failure = takeFailure(path, req.method);
     if (failure) {
       const headers = failure.retryAfter != null ? { 'retry-after': String(failure.retryAfter) } : {};
       return json(res, failure.status || 500, failure.body ?? { result: 'ERROR', message: [`injected HTTP ${failure.status || 500}`] }, headers);
